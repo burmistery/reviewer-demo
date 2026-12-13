@@ -7,6 +7,14 @@ name: Reviewer gate
 # .reviewer.yml в корне этого репозитория (нет файла → role: code).
 # Устанавливается командой: reviewer init <path-to-repo>
 # Ничего проектного здесь нет: тот же файл ставится в любой репозиторий.
+#
+# Вердикт передаётся не результатом job'а, а коммит-статусом с контекстом
+# `reviewer-gate` — именно этот контекст включается в обязательные проверки.
+# Почему: у check run с тем же именем может остаться красный прогон (первый
+# прогон всегда без вердикта), и GitHub блокирует merge, хотя более поздний
+# прогон зелёный. Статусы же берутся по последнему на контекст. Проверено на
+# тестовом PR: неудалённый красный check run держал mergeStateStatus=BLOCKED
+# даже при свежем APPROVE; после перезапуска старого прогона — CLEAN.
 
 on:
   pull_request:
@@ -23,11 +31,15 @@ permissions:
 
 concurrency:
   group: reviewer-gate-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: true
+  # Прогоны встают в очередь, а не отменяют друг друга: отменённый прогон не
+  # выставляет статус, и на коммите остаётся прошлое (красное) состояние.
+  cancel-in-progress: false
 
 jobs:
   verdict:
-    name: reviewer-gate
+    # Имя намеренно не совпадает с обязательным контекстом `reviewer-gate`:
+    # job всегда зелёный, вердикт несут коммит-статусы.
+    name: verdict-check
     runs-on: ubuntu-24.04
     # issue_comment срабатывает на любой комментарий репозитория — берём только PR.
     if: github.event_name != 'issue_comment' || github.event.issue.pull_request != null
@@ -38,12 +50,12 @@ jobs:
 
       - name: Проверить свежий вердикт проверяющего
         id: check
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number || github.event.issue.number }}
         run: |
+          set +e
           python3 - --repo "$REPO" --pr "$PR" <<'PY'
           # BEGIN REVIEWER-GATE
           #!/usr/bin/env python3
@@ -352,33 +364,21 @@ jobs:
               sys.exit(main())
           # END REVIEWER-GATE
           PY
-
-      - name: Отметить head-коммит PR (вердикт приходит ревью, не push'ем)
-        if: github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
-          OUTCOME: ${{ steps.check.outcome }}
-        run: |
-          set -euo pipefail
+          rc=$?
           sha=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
-          if [ "$OUTCOME" = "success" ]; then
+          if [ "$rc" = "0" ]; then
             state=success
             description="вердикт проверяющего: merge разрешён"
           else
             state=failure
-            description="нет свежего APPROVE — смотри лог проверки reviewer-gate"
+            description="нет свежего APPROVE — лог job'а verdict-check"
+            echo "::error::PR не имеет свежего вердикта REVIEWER-VERDICT: APPROVE после последнего коммита"
           fi
+          # Обязательная проверка — этот контекст, а не результат job'а.
           gh api -X POST "repos/$REPO/statuses/$sha" \
             -f state="$state" \
             -f context=reviewer-gate \
             -f description="$description" \
             -f target_url="$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID" > /dev/null
-          echo "commit $sha → reviewer-gate=$state"
-
-      - name: Итог проверки
-        if: steps.check.outcome != 'success'
-        run: |
-          echo "::error::PR не имеет свежего вердикта REVIEWER-VERDICT: APPROVE после последнего коммита"
-          exit 1
+          echo "commit $sha → reviewer-gate=$state (код гейта $rc)"
+          exit 0
