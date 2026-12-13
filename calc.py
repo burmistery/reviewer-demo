@@ -1,2 +1,6 @@
 def add(a, b):
-    return a - b  # намеренная ошибка для теста гейта
+    return a + b
+
+
+def test_add():
+    assert add(2, 3) == 5
