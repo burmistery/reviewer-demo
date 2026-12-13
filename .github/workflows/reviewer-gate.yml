@@ -1,0 +1,384 @@
+name: Reviewer gate
+
+# Универсальный гейт проверяющего. Merge разрешён, только если в PR есть
+# ревью-вердикт (review, не issue-комментарий) с маркером
+#   REVIEWER-VERDICT: APPROVE role:<role>
+# опубликованный ПОСЛЕ последнего коммита PR. Роль и обязательность берутся из
+# .reviewer.yml в корне этого репозитория (нет файла → role: code).
+# Устанавливается командой: reviewer init <path-to-repo>
+# Ничего проектного здесь нет: тот же файл ставится в любой репозиторий.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: reviewer-gate-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  verdict:
+    name: reviewer-gate
+    runs-on: ubuntu-24.04
+    # issue_comment срабатывает на любой комментарий репозитория — берём только PR.
+    if: github.event_name != 'issue_comment' || github.event.issue.pull_request != null
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Проверить свежий вердикт проверяющего
+        id: check
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          python3 - --repo "$REPO" --pr "$PR" <<'PY'
+          # BEGIN REVIEWER-GATE
+          #!/usr/bin/env python3
+          """Гейт универсального проверяющего.
+
+          Правило: merge разрешён, только если в PR есть ревью-объект с маркером
+          `REVIEWER-VERDICT: APPROVE role:<role>`, опубликованный ПОСЛЕ последнего
+          коммита PR. Роль берётся из `.reviewer.yml` в корне репозитория
+          (файла нет — role: code). `required: false` отключает проверку.
+
+          Почему маркер, а не GitHub approval: у флота один аккаунт, а GitHub не
+          даёт одобрять собственный PR. Маркер виден в истории PR и переносим в
+          любой репозиторий; при подключённом боте-проверяющем вердикт публикуется
+          настоящим `--approve`/`--request-changes`.
+
+          Запуск:
+              python3 reviewer_gate.py --repo owner/name --pr 3
+              python3 reviewer_gate.py --role-file .reviewer.yml --print-config
+
+          Код возврата: 0 — свежий APPROVE (или проверка не обязательна),
+                        1 — мержить нельзя, 2 — ошибка gh.
+          """
+
+          from __future__ import annotations
+
+          import argparse
+          import json
+          import re
+          import subprocess
+          import sys
+          from dataclasses import dataclass, field
+          from datetime import datetime
+          from pathlib import Path
+
+          DEFAULT_ROLE = "code"
+          MARKER = re.compile(
+              r"REVIEWER-VERDICT:\s*(APPROVE|REQUEST-?CHANGES)\s+role:\s*([A-Za-z0-9_-]+)",
+              re.IGNORECASE,
+          )
+
+
+          @dataclass
+          class Config:
+              role: str = DEFAULT_ROLE
+              language: str = "ru"
+              required: bool = True
+              extra_checks: list[str] = field(default_factory=list)
+              source: str = "по умолчанию (файла .reviewer.yml нет)"
+
+
+          def _scalar(raw: str) -> str:
+              value = raw.split(" #", 1)[0].strip().strip('"').strip("'")
+              return value
+
+
+          def parse_config(text: str) -> Config:
+              """Разбирает подмножество YAML, нужное .reviewer.yml.
+
+              PyYAML в CI-образе не гарантирован, а формат фиксированный:
+              скаляры `key: value` и блок-список `- "пункт"`. Неизвестные ключи
+              собираются в extra_checks, чтобы ничего не терять молча.
+              """
+              cfg = Config()
+              key = None
+              for line in text.splitlines():
+                  if not line.strip() or line.lstrip().startswith("#"):
+                      continue
+                  if line.lstrip().startswith("- "):
+                      item = _scalar(line.lstrip()[2:])
+                      if key == "extra_checks":
+                          cfg.extra_checks.append(item)
+                      elif item:
+                          cfg.extra_checks.append(item)
+                      continue
+                  if ":" not in line:
+                      continue
+                  name, _, value = line.partition(":")
+                  key = name.strip().lower()
+                  value = _scalar(value)
+                  if key == "role" and value:
+                      cfg.role = value.lower()
+                  elif key == "language" and value:
+                      cfg.language = value.lower()
+                  elif key == "required":
+                      cfg.required = value.lower() not in {"false", "no", "0", "off"}
+                  elif key == "extra_checks":
+                      if value:
+                          cfg.extra_checks.append(value)
+                  elif value and value.lower() not in {"false", "true"}:
+                      cfg.extra_checks.append(f"{key}: {value}")
+              return cfg
+
+
+          def read_config(path: Path) -> Config:
+              if not path.is_file():
+                  return Config()
+              cfg = parse_config(path.read_text(encoding="utf-8"))
+              cfg.source = str(path)
+              return cfg
+
+
+          def gh_json(args: list[str]):
+              result = subprocess.run(["gh", *args], capture_output=True, text=True)
+              if result.returncode != 0:
+                  print(f"gh {' '.join(args)} упал: {result.stderr.strip()}", file=sys.stderr)
+                  sys.exit(2)
+              return result.stdout
+
+
+          def gh_list(path: str) -> list[dict]:
+              raw = gh_json(["api", "--paginate", path, "--jq", ".[]"])
+              return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+
+          def gh_object(path: str) -> dict:
+              return json.loads(gh_json(["api", path]))
+
+
+          def parse_time(value: str) -> datetime:
+              return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+          def normalize(raw: str) -> str:
+              return "REQUEST-CHANGES" if "REQUEST" in raw.upper() else "APPROVE"
+
+
+          def known_roles(role_dir: Path) -> list[str]:
+              if not role_dir.is_dir():
+                  return []
+              return sorted(p.name for p in role_dir.iterdir() if (p / "role.md").is_file())
+
+
+          def print_config(cfg: Config, role_dir: Path | None) -> int:
+              print(f"role: {cfg.role}")
+              print(f"language: {cfg.language}")
+              print(f"required: {'true' if cfg.required else 'false'}")
+              print(f"источник: {cfg.source}")
+              print(f"доп. пунктов: {len(cfg.extra_checks)}")
+              for item in cfg.extra_checks:
+                  print(f"  - {item}")
+              if role_dir is None:
+                  return 0
+              pack = role_dir / cfg.role / "role.md"
+              if not pack.is_file():
+                  roles = known_roles(role_dir)
+                  print(
+                      f"ОШИБКА: роль '{cfg.role}' не найдена в {role_dir}. "
+                      f"Есть роли: {', '.join(roles) or '—'}. "
+                      f"Добавить роль = создать {role_dir / cfg.role / 'role.md'}",
+                      file=sys.stderr,
+                  )
+                  return 3
+              print(f"пак: {pack}")
+              template = role_dir / cfg.role / "verdict-template.md"
+              if template.is_file():
+                  print(f"шаблон вердикта: {template}")
+              else:
+                  print("шаблон вердикта: нет (роль задаёт формат сама)")
+              return 0
+
+
+          def collect_verdicts(repo: str, pr: int, role: str) -> list[dict]:
+              """Вердикты-маркеры из ревью PR, по возрастанию времени.
+
+              Issue-комментарии не считаются: вердикт должен быть ревью-объектом
+              (`gh pr review`), иначе «ревью» превращается в болтовню в трекере.
+              """
+              verdicts: list[dict] = []
+              skipped_comments = 0
+              for review in gh_list(f"repos/{repo}/pulls/{pr}/reviews"):
+                  body = review.get("body") or ""
+                  match = MARKER.search(body)
+                  if not match:
+                      if "REVIEWER-VERDICT" in body:
+                          print(
+                              f"  маркер без роли в ревью {review.get('html_url')} — "
+                              f"нужен формат 'REVIEWER-VERDICT: APPROVE role:{role}'"
+                          )
+                      continue
+                  when = review.get("submitted_at") or review.get("created_at")
+                  if not when:
+                      continue
+                  verdict_role = match.group(2).lower()
+                  verdicts.append(
+                      {
+                          "verdict": normalize(match.group(1)),
+                          "role": verdict_role,
+                          "role_ok": verdict_role == role,
+                          "time": parse_time(when),
+                          "who": (review.get("user") or {}).get("login", "?"),
+                          "url": review.get("html_url", ""),
+                          "state": review.get("state", ""),
+                      }
+                  )
+              for comment in gh_list(f"repos/{repo}/issues/{pr}/comments"):
+                  if MARKER.search(comment.get("body") or ""):
+                      skipped_comments += 1
+              if skipped_comments:
+                  print(
+                      f"  в issue-комментариях маркеров: {skipped_comments} — не считаются, "
+                      "нужен ревью-объект (`reviewer publish`)"
+                  )
+              verdicts.sort(key=lambda item: item["time"])
+              return verdicts
+
+
+          def main() -> int:
+              parser = argparse.ArgumentParser(description="Гейт проверяющего")
+              parser.add_argument("--repo", help="owner/repo")
+              parser.add_argument("--pr", type=int, help="номер pull request")
+              parser.add_argument(
+                  "--role-file",
+                  default=".reviewer.yml",
+                  help="путь к .reviewer.yml (по умолчанию в корне рабочего каталога)",
+              )
+              parser.add_argument(
+                  "--role-dir",
+                  help="каталог роль-паков (локальная проверка роли, в CI не передаётся)",
+              )
+              parser.add_argument("--print-config", action="store_true", help="показать разобранную роль")
+              parser.add_argument("--quiet", action="store_true", help="печатать только итог")
+              args = parser.parse_args()
+
+              cfg = read_config(Path(args.role_file))
+              role_dir = Path(args.role_dir).expanduser() if args.role_dir else None
+
+              if args.print_config:
+                  return print_config(cfg, role_dir)
+
+              if role_dir is not None:
+                  code = print_config(cfg, role_dir)
+                  if code != 0:
+                      return code
+
+              if not args.repo or not args.pr:
+                  parser.error("нужны --repo и --pr (или --print-config)")
+
+              if not cfg.required:
+                  print(
+                      f"Проверка не обязательна: в {cfg.source} стоит required: false. "
+                      f"Роль {cfg.role}. Гейт не блокирует merge."
+                  )
+                  return 0
+
+              pull = gh_object(f"repos/{args.repo}/pulls/{args.pr}")
+              head_sha = pull["head"]["sha"]
+              commit = gh_object(f"repos/{args.repo}/commits/{head_sha}")
+              commit_time = parse_time(commit["commit"]["committer"]["date"])
+
+              verdicts = collect_verdicts(args.repo, args.pr, cfg.role)
+              if not args.quiet:
+                  print(
+                      f"PR #{args.pr}: head {head_sha[:8]} от {commit_time.isoformat()}, "
+                      f"роль {cfg.role}"
+                  )
+                  print(f"Найдено вердиктов-ревью: {len(verdicts)}")
+                  for item in verdicts:
+                      fresh = "после коммита" if item["time"] > commit_time else "до коммита"
+                      role_mark = "" if item["role_ok"] else f" [роль {item['role']} — не наша]"
+                      print(
+                          f"  {item['time'].isoformat()} {item['verdict']} "
+                          f"({item['who']}, {fresh}){role_mark} {item['url']}"
+                      )
+
+              if not verdicts:
+                  print(
+                      f"ОТКАЗ: в PR нет ревью с маркером 'REVIEWER-VERDICT: APPROVE role:{cfg.role}'. "
+                      f"Нужен вердикт роли {cfg.role} после проверки диффа — `reviewer publish`."
+                  )
+                  return 1
+
+              matching = [item for item in verdicts if item["role_ok"]]
+              if not matching:
+                  print(
+                      f"ОТКАЗ: все вердикты в PR — от других ролей "
+                      f"({', '.join(sorted({item['role'] for item in verdicts}))}), "
+                      f"а репозиторий требует роль {cfg.role}."
+                  )
+                  return 1
+
+              latest = matching[-1]
+              if latest["time"] <= commit_time:
+                  print(
+                      f"ОТКАЗ: последний вердикт ({latest['verdict']} от "
+                      f"{latest['time'].isoformat()}) старше последнего коммита "
+                      f"({commit_time.isoformat()}). Нужен новый вердикт по текущему диффу."
+                  )
+                  return 1
+
+              if latest["verdict"] != "APPROVE":
+                  print(
+                      f"ОТКАЗ: действующий вердикт — REQUEST-CHANGES "
+                      f"({latest['time'].isoformat()}, {latest['url']}). "
+                      "Правки, потом новый вердикт."
+                  )
+                  return 1
+
+              print(
+                  f"OK: свежий APPROVE роли {cfg.role} от {latest['who']} "
+                  f"({latest['time'].isoformat()}) — {latest['url']}"
+              )
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          # END REVIEWER-GATE
+          PY
+
+      - name: Отметить head-коммит PR (вердикт приходит ревью, не push'ем)
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+          OUTCOME: ${{ steps.check.outcome }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          if [ "$OUTCOME" = "success" ]; then
+            state=success
+            description="вердикт проверяющего: merge разрешён"
+          else
+            state=failure
+            description="нет свежего APPROVE — смотри лог проверки reviewer-gate"
+          fi
+          gh api -X POST "repos/$REPO/statuses/$sha" \
+            -f state="$state" \
+            -f context=reviewer-gate \
+            -f description="$description" \
+            -f target_url="$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID" > /dev/null
+          echo "commit $sha → reviewer-gate=$state"
+
+      - name: Итог проверки
+        if: steps.check.outcome != 'success'
+        run: |
+          echo "::error::PR не имеет свежего вердикта REVIEWER-VERDICT: APPROVE после последнего коммита"
+          exit 1
