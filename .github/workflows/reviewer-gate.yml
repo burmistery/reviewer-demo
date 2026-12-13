@@ -23,7 +23,11 @@ permissions:
 
 concurrency:
   group: reviewer-gate-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: true
+  # НЕ cancel-in-progress: отменённый прогон оставляет на head-коммите проверку
+  # CANCELLED, и GitHub считает её незакрытой — merge блокируется даже после
+  # свежего APPROVE (проверено на тестовом PR: CANCELLED + SUCCESS = BLOCKED).
+  # Без отмены прогоны встают в очередь: последний видит актуальное состояние.
+  cancel-in-progress: false
 
 jobs:
   verdict:
